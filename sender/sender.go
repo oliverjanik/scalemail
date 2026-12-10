@@ -23,6 +23,11 @@ type Connection struct {
 	hello string
 
 	signers Signers
+
+	// routes maps a recipient domain to the relay (host:port) that takes its mail instead of the
+	// domain's MX. routed is set while the open session is to such a relay.
+	routes map[string]string
+	routed bool
 }
 
 func NewConnection(hello string, options ...func(*Connection)) *Connection {
@@ -41,23 +46,36 @@ func WithDKIM(signers Signers) func(*Connection) {
 	}
 }
 
+// WithRoutes sends mail for the given recipient domains (lower case) to a fixed relay, as
+// host:port, instead of looking up their MX.
+func WithRoutes(routes map[string]string) func(*Connection) {
+	return func(c *Connection) {
+		c.routes = routes
+	}
+}
+
 // Opens an SMTP connection to given host
 func (c *Connection) Open(host string) error {
-	// find target server, e.g. gmail
-	mda, err := findMDA(host)
-	if err != nil {
-		return fmt.Errorf("failed to look up MX record for %v: %v", host, err)
+	addr, routed := c.routes[strings.ToLower(host)]
+	if !routed {
+		// find target server, e.g. gmail
+		mda, err := findMDA(host)
+		if err != nil {
+			return fmt.Errorf("failed to look up MX record for %v: %v", host, err)
+		}
+
+		// remove trailing dot from the MX record
+		addr = strings.TrimSuffix(mda, ".") + ":25"
 	}
 
-	// remove trailing dot from the MX record
-	addr := strings.TrimSuffix(mda, ".")
-
-	c.c, err = smtp.Dial(addr + ":25") // add port
+	var err error
+	c.c, err = smtp.Dial(addr)
 	if err != nil {
 		return fmt.Errorf("failed to dial %v: %v", host, err)
 	}
 
 	c.broken = false
+	c.routed = routed
 
 	if c == nil { // no connection let's short circuit
 		return fmt.Errorf("connection not made to %v", host)
@@ -108,8 +126,12 @@ func (c *Connection) Send(msg *emailq.Msg) error {
 
 	// From here the server is reading the body: a failure leaves the session mid-DATA, where an
 	// RSET would be read as body text, so the session is given up.
-	// if the sender domain has no key or signing fails, send the message without signature
-	signer := c.signers.For(msg.From)
+	// if the sender domain has no key or signing fails, send the message without signature.
+	// A routed message is signed by the relay that delivers it, not twice.
+	var signer *Signer
+	if !c.routed {
+		signer = c.signers.For(msg.From)
+	}
 	if signer == nil || signer.Sign(msg.Data, w) != nil {
 		if _, err = w.Write(msg.Data); err != nil {
 			c.broken = true

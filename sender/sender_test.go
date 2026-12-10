@@ -2,6 +2,8 @@ package sender
 
 import (
 	"bufio"
+	"crypto/ed25519"
+	"crypto/rand"
 	"net"
 	"net/smtp"
 	"strings"
@@ -16,6 +18,7 @@ type fakeMX struct {
 	rejectRcpt   string // RCPT TO answered 550
 	dropOnRcpt   string // RCPT TO that makes the server hang up
 	rejectBodyOf string // sender whose message is refused after the body
+	bodies       chan string // when set, receives each accepted message body
 }
 
 func (f fakeMX) serve(conn net.Conn) {
@@ -28,6 +31,7 @@ func (f fakeMX) serve(conn net.Conn) {
 
 	inTxn := false
 	from := ""
+	var body strings.Builder
 
 	for {
 		line, err := r.ReadString('\n')
@@ -60,6 +64,7 @@ func (f fakeMX) serve(conn net.Conn) {
 			reply("250 2.1.5 Recipient OK")
 		case upper == "DATA":
 			reply("354 Start mail input")
+			body.Reset()
 			for {
 				l, err := r.ReadString('\n')
 				if err != nil {
@@ -68,11 +73,15 @@ func (f fakeMX) serve(conn net.Conn) {
 				if l == ".\r\n" {
 					break
 				}
+				body.WriteString(l)
 			}
 			inTxn = false
 			if f.rejectBodyOf != "" && strings.Contains(from, f.rejectBodyOf) {
 				reply("554 5.7.1 Message rejected")
 				continue
+			}
+			if f.bodies != nil {
+				f.bodies <- body.String()
 			}
 			reply("250 2.6.0 Queued")
 		case upper == "RSET":
@@ -161,5 +170,49 @@ func TestDroppedConnectionMarksTheSessionUnusable(t *testing.T) {
 
 	if c.Usable() {
 		t.Fatal("session should be unusable after the server hangs up")
+	}
+}
+
+// A routed domain goes to its relay rather than its MX, and is left for that relay to sign.
+func TestRoutedDomainGoesToItsRelayUnsigned(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer ln.Close()
+
+	bodies := make(chan string, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err == nil {
+			fakeMX{bodies: bodies}.serve(conn)
+		}
+	}()
+
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+
+	c := NewConnection("test.local",
+		WithDKIM(Signers{"unifii.test": NewSigner("unifii.test", "s1", key)}),
+		WithRoutes(map[string]string{"example.org": ln.Addr().String()}))
+
+	// the domain is matched whatever its case; example.org has no real MX to fall back to
+	if err := c.Open("Example.ORG"); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	if err := c.Hello(); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+
+	if err := c.Send(msg("noreply@unifii.test", "someone@example.org")); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	if body := <-bodies; strings.Contains(body, "DKIM-Signature") {
+		t.Errorf("routed message was signed:\n%s", body)
 	}
 }

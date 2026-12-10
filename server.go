@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/ioutil"
 	"log"
+	"net"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -17,18 +18,20 @@ import (
 	"scalemail/sender"
 )
 
-const version = "0.13"
+const version = "0.14"
 
 var (
 	q         *emailq.EmailQ
 	localname string
 	signers   = sender.Signers{}
+	routes    = map[string]string{}
 	signal    chan struct{}
 )
 
 func main() {
 	flag.StringVar(&localname, "localname", "localhost", "What server sends out as helo greeting")
 	flag.Func("dkim", "DKIM signing key as domain:selector:keyfile, repeat for each sending domain", addDKIM)
+	flag.Func("route", "deliver a recipient domain to a relay instead of its MX, as domain=host:port; repeat for each domain", addRoute)
 	flag.Parse()
 
 	log.Println("Localname:", localname)
@@ -153,7 +156,7 @@ func sendBatch(host string, messages []msgWithKey) {
 		return
 	}
 
-	c := sender.NewConnection(localname, sender.WithDKIM(signers))
+	c := sender.NewConnection(localname, sender.WithDKIM(signers), sender.WithRoutes(routes))
 	defer func() {
 		if c.Usable() {
 			c.Quit()
@@ -165,7 +168,11 @@ func sendBatch(host string, messages []msgWithKey) {
 		if !c.Usable() {
 			c.Close()
 
-			log.Println("Connecting to", host)
+			if relay, ok := routes[strings.ToLower(host)]; ok {
+				log.Println("Connecting to", host, "via", relay)
+			} else {
+				log.Println("Connecting to", host)
+			}
 
 			if err := connect(c, host); err != nil {
 				for _, rest := range messages[i:] {
@@ -259,6 +266,25 @@ func addDKIM(value string) error {
 
 	signers[domain] = sender.NewSigner(domain, selector, key)
 	log.Println("DKIM signing enabled for", domain, "selector", selector)
+
+	return nil
+}
+
+// parses one -route value: mail for the domain goes to the relay at host:port instead of the domain's MX
+func addRoute(value string) error {
+	parts := strings.SplitN(value, "=", 2)
+	if len(parts) != 2 || parts[0] == "" {
+		return fmt.Errorf("expected domain=host:port, got %q", value)
+	}
+
+	domain, relay := strings.ToLower(parts[0]), parts[1]
+
+	if _, _, err := net.SplitHostPort(relay); err != nil {
+		return fmt.Errorf("expected domain=host:port, got %q: %v", value, err)
+	}
+
+	routes[domain] = relay
+	log.Println("Routing", domain, "via", relay)
 
 	return nil
 }
