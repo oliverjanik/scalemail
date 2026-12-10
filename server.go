@@ -143,8 +143,6 @@ type msgWithKey struct {
 }
 
 func sendBatch(host string, messages []msgWithKey) {
-	c := sender.NewConnection(localname, sender.WithDKIM(signers))
-
 	if host == "example.com" {
 		log.Println("Skipping test domain:", host)
 
@@ -155,42 +153,55 @@ func sendBatch(host string, messages []msgWithKey) {
 		return
 	}
 
-	log.Println("Connecting to", host)
+	c := sender.NewConnection(localname, sender.WithDKIM(signers))
+	defer func() {
+		if c.Usable() {
+			c.Quit()
+		}
+	}()
 
-	err := c.Open(host)
-	if err != nil {
-		for _, m := range messages {
-			handleError(m.key, m.msg, err)
+	for i, m := range messages {
+		// Connect for the first message, and again after a failure that cost the session.
+		if !c.Usable() {
+			c.Close()
+
+			log.Println("Connecting to", host)
+
+			if err := connect(c, host); err != nil {
+				for _, rest := range messages[i:] {
+					handleError(rest.key, rest.msg, err)
+				}
+
+				return
+			}
 		}
 
-		return
-	}
-
-	defer c.Quit()
-
-	err = c.Hello()
-	if err != nil {
-		for _, m := range messages {
-			handleError(m.key, m.msg, err)
-		}
-
-		return
-	}
-
-	for _, m := range messages {
 		if m.msg.Retry == 0 {
 			log.Println("Sending email out to", m.msg.To)
 		} else {
 			log.Printf("Retrying (%v) email out to %v\n", m.msg.Retry, m.msg.To)
 		}
 
-		err = c.Send(m.msg)
+		err := c.Send(m.msg)
 		if err != nil {
 			handleError(m.key, m.msg, err)
 		} else {
 			handleSuccess(m.key)
 		}
 	}
+}
+
+func connect(c *sender.Connection, host string) error {
+	if err := c.Open(host); err != nil {
+		return err
+	}
+
+	if err := c.Hello(); err != nil {
+		c.Close()
+		return err
+	}
+
+	return nil
 }
 
 func groupByHost(keys [][]byte, messages []*emailq.Msg) map[string][]msgWithKey {
