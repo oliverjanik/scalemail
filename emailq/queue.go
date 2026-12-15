@@ -101,6 +101,10 @@ func (q *EmailQ) Settle(key []byte, deferred, rejected []string) error {
 			return fmt.Errorf("Message not found in outgoing bucket")
 		}
 
+		if len(deferred) == 0 && len(rejected) == 0 {
+			return outgoing.Delete(key)
+		}
+
 		m := decode(v)
 
 		if err := outgoing.Delete(key); err != nil {

@@ -187,24 +187,11 @@ func sendBatch(host string, messages []msgWithKey) {
 			log.Printf("Retrying (%v) email out to %v\n", m.msg.Retry, m.msg.To)
 		}
 
-		refused, err := c.Send(m.msg)
-		if err != nil {
-			log.Printf("Sending failed for %v: %v\n", m.msg.To, err)
-
-			if sender.Permanent(err) {
-				finish(m.key, m.msg, nil, m.msg.To)
-			} else {
-				finish(m.key, m.msg, m.msg.To, nil)
-			}
-
-			continue
-		}
-
 		var deferred, rejected []string
-		for _, r := range refused {
+		for _, r := range c.Send(m.msg) {
 			log.Printf("Sending failed for %v: %v\n", r.Addr, r.Err)
 
-			if sender.Permanent(r.Err) {
+			if r.Permanent {
 				rejected = append(rejected, r.Addr)
 			} else {
 				deferred = append(deferred, r.Addr)

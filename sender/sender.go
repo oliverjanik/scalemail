@@ -88,41 +88,49 @@ func (c *Connection) Hello() error {
 	return nil
 }
 
-// Refusal is a recipient the server turned down at RCPT TO, with its reply.
+// Refusal is a recipient the message did not reach, with the reply or error that stopped it.
 type Refusal struct {
-	Addr string
-	Err  error
+	Addr      string
+	Err       error
+	Permanent bool // a 5xx reply: sending again will not help
 }
 
-// Send delivers one message to the recipients the server accepts and returns the ones it refused.
-// An error means the message failed for every recipient. Either way the session is left ready for
-// the next message (RSET after a rejected command) or marked unusable; see Usable.
-func (c *Connection) Send(msg *emailq.Msg) ([]Refusal, error) {
+// Send delivers one message and returns the recipients it did not reach. The session is left ready
+// for the next message (RSET after a rejected command) or marked unusable; see Usable.
+func (c *Connection) Send(msg *emailq.Msg) []Refusal {
 	if err := c.c.Mail(msg.From); err != nil {
-		return nil, c.abort(err)
+		return refuseAll(msg.To, c.abort(err))
 	}
 
 	// A refused recipient does not stop the others: Microsoft 365 answers 452 for every recipient
 	// after the first while it throttles a sending IP (RFC 5321 3.3: send those later).
 	var refused []Refusal
-	for _, addr := range msg.To {
-		if err := c.c.Rcpt(addr); err != nil {
-			if !isReply(err) {
-				return nil, c.abort(err)
-			}
-
-			refused = append(refused, Refusal{addr, err})
+	var accepted []string
+	for i, addr := range msg.To {
+		err := c.c.Rcpt(addr)
+		if err == nil {
+			accepted = append(accepted, addr)
+			continue
 		}
+
+		if !isReply(err) {
+			return append(refused, refuseAll(append(accepted, msg.To[i:]...), c.abort(err))...)
+		}
+
+		// RFC 5321 4.5.3.1.10: a 552 to RCPT is the older "too many recipients", to be retried.
+		var reply *textproto.Error
+		errors.As(err, &reply)
+		refused = append(refused, Refusal{addr, err, reply.Code >= 500 && reply.Code != 552})
 	}
 
-	if len(refused) == len(msg.To) {
+	if len(accepted) == 0 {
 		c.reset()
-		return refused, nil
+		return refused
 	}
 
 	w, err := c.c.Data()
 	if err != nil {
-		return nil, c.abort(err)
+		return append(refused, refuseAll(accepted, c.abort(err))...)
 	}
 
 	// From here the server is reading the body: a failure leaves the session mid-DATA, where an
@@ -132,7 +140,7 @@ func (c *Connection) Send(msg *emailq.Msg) ([]Refusal, error) {
 	if signer == nil || signer.Sign(msg.Data, w) != nil {
 		if _, err = w.Write(msg.Data); err != nil {
 			c.broken = true
-			return nil, err
+			return append(refused, refuseAll(accepted, err)...)
 		}
 	}
 
@@ -142,10 +150,22 @@ func (c *Connection) Send(msg *emailq.Msg) ([]Refusal, error) {
 		if !isReply(err) {
 			c.broken = true
 		}
-		return nil, err
+		return append(refused, refuseAll(accepted, err)...)
 	}
 
-	return refused, nil
+	return refused
+}
+
+func refuseAll(to []string, err error) []Refusal {
+	var reply *textproto.Error
+	permanent := errors.As(err, &reply) && reply.Code >= 500
+
+	refused := make([]Refusal, len(to))
+	for i, addr := range to {
+		refused[i] = Refusal{addr, err, permanent}
+	}
+
+	return refused
 }
 
 // abort ends a transaction the server refused part-way, so that the next MAIL FROM is not
@@ -164,12 +184,6 @@ func (c *Connection) reset() {
 	if c.c.Reset() != nil {
 		c.broken = true
 	}
-}
-
-// Permanent reports whether err is a 5xx reply: sending the same thing again will not help.
-func Permanent(err error) bool {
-	var reply *textproto.Error
-	return errors.As(err, &reply) && reply.Code >= 500
 }
 
 // Usable reports whether the session can carry another message.

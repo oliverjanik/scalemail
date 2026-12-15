@@ -136,17 +136,17 @@ func msg(from string, to ...string) *emailq.Msg {
 func TestRejectedRecipientDoesNotPoisonTheSession(t *testing.T) {
 	c := dialFake(t, fakeMX{rejectRcpt: "gone@example.org"})
 
-	refused, err := c.Send(msg("no-reply@unifii.test", "gone@example.org"))
-	if err != nil || len(refused) != 1 || !Permanent(refused[0].Err) {
-		t.Fatalf("expected gone@ refused for good, got %v, %v", refused, err)
+	refused := c.Send(msg("no-reply@unifii.test", "gone@example.org"))
+	if len(refused) != 1 || !refused[0].Permanent {
+		t.Fatalf("expected gone@ refused for good, got %v", refused)
 	}
 
 	if !c.Usable() {
 		t.Fatal("session should stay usable after a rejected recipient")
 	}
 
-	if _, err := c.Send(msg("no-reply@unifii.test", "ok@example.org")); err != nil {
-		t.Fatalf("next message on the same session failed: %v", err)
+	if refused := c.Send(msg("no-reply@unifii.test", "ok@example.org")); refused != nil {
+		t.Fatalf("next message on the same session failed: %v", refused)
 	}
 }
 
@@ -156,42 +156,43 @@ func TestRefusedRecipientsDoNotStopTheOthers(t *testing.T) {
 	delivered := make(chan []string, 1)
 	c := dialFake(t, fakeMX{deferRcpt: "later@example.org", rejectRcpt: "gone@example.org", delivered: delivered})
 
-	refused, err := c.Send(msg("no-reply@unifii.test", "ok@example.org", "later@example.org", "gone@example.org"))
-	if err != nil {
-		t.Fatalf("send failed: %v", err)
-	}
+	refused := c.Send(msg("no-reply@unifii.test", "ok@example.org", "later@example.org", "gone@example.org"))
 
 	if got := <-delivered; len(got) != 1 || !strings.Contains(got[0], "ok@example.org") {
 		t.Fatalf("body went to %v, want ok@ only", got)
 	}
 
-	if len(refused) != 2 || refused[0].Addr != "later@example.org" || Permanent(refused[0].Err) ||
-		refused[1].Addr != "gone@example.org" || !Permanent(refused[1].Err) {
+	if len(refused) != 2 || refused[0].Addr != "later@example.org" || refused[0].Permanent ||
+		refused[1].Addr != "gone@example.org" || !refused[1].Permanent {
 		t.Fatalf("want later@ deferred and gone@ rejected, got %v", refused)
 	}
 }
 
-func TestRejectedBodyLeavesTheSessionUsable(t *testing.T) {
-	c := dialFake(t, fakeMX{rejectBodyOf: "spammy@unifii.test"})
+// A body refused for good is final for the recipients that were sent it, not for one deferred earlier.
+func TestRejectedBodyKeepsEarlierDeferrals(t *testing.T) {
+	c := dialFake(t, fakeMX{deferRcpt: "later@example.org", rejectBodyOf: "spammy@unifii.test"})
 
-	if _, err := c.Send(msg("spammy@unifii.test", "ok@example.org")); !Permanent(err) {
-		t.Fatalf("expected the body to be rejected for good, got %v", err)
+	refused := c.Send(msg("spammy@unifii.test", "ok@example.org", "later@example.org"))
+
+	if len(refused) != 2 || refused[0].Addr != "later@example.org" || refused[0].Permanent ||
+		refused[1].Addr != "ok@example.org" || !refused[1].Permanent {
+		t.Fatalf("want later@ deferred and ok@ rejected, got %v", refused)
 	}
 
 	if !c.Usable() {
 		t.Fatal("session should stay usable after the server refuses a body")
 	}
 
-	if _, err := c.Send(msg("no-reply@unifii.test", "ok@example.org")); err != nil {
-		t.Fatalf("next message on the same session failed: %v", err)
+	if refused := c.Send(msg("no-reply@unifii.test", "ok@example.org")); refused != nil {
+		t.Fatalf("next message on the same session failed: %v", refused)
 	}
 }
 
 func TestDroppedConnectionMarksTheSessionUnusable(t *testing.T) {
 	c := dialFake(t, fakeMX{dropOnRcpt: "hangup@example.org"})
 
-	if _, err := c.Send(msg("no-reply@unifii.test", "hangup@example.org")); err == nil || Permanent(err) {
-		t.Fatalf("expected the dropped connection to fail the send for a retry, got %v", err)
+	if refused := c.Send(msg("no-reply@unifii.test", "ok@example.org", "hangup@example.org")); len(refused) != 2 || refused[0].Permanent {
+		t.Fatalf("expected both recipients kept for a retry, got %v", refused)
 	}
 
 	if c.Usable() {
