@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"os"
 	"testing"
+
+	"github.com/boltdb/bolt"
 )
 
 const (
@@ -43,7 +45,7 @@ func TestNormalFlow(t *testing.T) {
 		t.Fatal("Error popping:", err)
 	}
 
-	err = q.RemoveDelivered(key)
+	err = q.Settle(key, nil, nil)
 	if err != nil {
 		t.Fatal("Error removing delivered:", err)
 	}
@@ -57,7 +59,7 @@ func TestRetryFlow(t *testing.T) {
 		t.Fatal("Error popping:", err)
 	}
 
-	err = q.Retry(key)
+	err = q.Settle(key, []string{"a", "b"}, nil)
 	if err != nil {
 		t.Fatal("Error pushing retry:", err)
 	}
@@ -68,18 +70,37 @@ func TestRetryFlow(t *testing.T) {
 	}
 }
 
-func TestDeadFlow(t *testing.T) {
-	err := q.Push(createMsg())
+// A partly delivered message: "b" was deferred and "c" rejected, so only they stay queued.
+func TestSettleSplitsRecipients(t *testing.T) {
+	m := createMsg()
+	m.To = []string{"a", "b", "c"}
+	q.Push(m)
 
 	key, _, err := q.Pop()
 	if err != nil || key == nil {
 		t.Fatal("Error popping:", err)
 	}
 
-	err = q.Kill(key)
-	if err != nil {
-		t.Fatal("Error pushing dead letter:", err)
+	if err := q.Settle(key, []string{"b"}, []string{"c"}); err != nil {
+		t.Fatal("Error settling:", err)
 	}
+
+	q.db.View(func(tx *bolt.Tx) error {
+		_, v := tx.Bucket(incomingBucket).Cursor().Last()
+		if retry := decode(v); len(retry.To) != 1 || retry.To[0] != "b" || retry.Retry != 1 {
+			t.Errorf("retry queued as %v (retry %v), want [b] (retry 1)", retry.To, retry.Retry)
+		}
+
+		if dead := decode(tx.Bucket(deadBucket).Get(key)); len(dead.To) != 1 || dead.To[0] != "c" {
+			t.Errorf("dead letter holds %v, want [c]", dead.To)
+		}
+
+		if tx.Bucket(outgoingBucket).Get(key) != nil {
+			t.Error("message is still in outgoing")
+		}
+
+		return nil
+	})
 }
 
 func TestCrashFlow(t *testing.T) {
@@ -108,7 +129,7 @@ func TestCrashFlow(t *testing.T) {
 		t.Fatal("Outgoing message does not match", string(k1), string(k2))
 	}
 
-	err = q.RemoveDelivered(k2)
+	err = q.Settle(k2, nil, nil)
 	if err != nil {
 		t.Fatal("Error removing delivered:", err)
 	}

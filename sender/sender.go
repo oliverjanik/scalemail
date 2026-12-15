@@ -88,22 +88,41 @@ func (c *Connection) Hello() error {
 	return nil
 }
 
-// Send delivers one message. On failure it leaves the session ready for the next message
-// (RSET after a rejected command) or marks it unusable; see Usable.
-func (c *Connection) Send(msg *emailq.Msg) error {
+// Refusal is a recipient the server turned down at RCPT TO, with its reply.
+type Refusal struct {
+	Addr string
+	Err  error
+}
+
+// Send delivers one message to the recipients the server accepts and returns the ones it refused.
+// An error means the message failed for every recipient. Either way the session is left ready for
+// the next message (RSET after a rejected command) or marked unusable; see Usable.
+func (c *Connection) Send(msg *emailq.Msg) ([]Refusal, error) {
 	if err := c.c.Mail(msg.From); err != nil {
-		return c.abort(err)
+		return nil, c.abort(err)
 	}
 
+	// A refused recipient does not stop the others: Microsoft 365 answers 452 for every recipient
+	// after the first while it throttles a sending IP (RFC 5321 3.3: send those later).
+	var refused []Refusal
 	for _, addr := range msg.To {
 		if err := c.c.Rcpt(addr); err != nil {
-			return c.abort(err)
+			if !isReply(err) {
+				return nil, c.abort(err)
+			}
+
+			refused = append(refused, Refusal{addr, err})
 		}
+	}
+
+	if len(refused) == len(msg.To) {
+		c.reset()
+		return refused, nil
 	}
 
 	w, err := c.c.Data()
 	if err != nil {
-		return c.abort(err)
+		return nil, c.abort(err)
 	}
 
 	// From here the server is reading the body: a failure leaves the session mid-DATA, where an
@@ -113,7 +132,7 @@ func (c *Connection) Send(msg *emailq.Msg) error {
 	if signer == nil || signer.Sign(msg.Data, w) != nil {
 		if _, err = w.Write(msg.Data); err != nil {
 			c.broken = true
-			return err
+			return nil, err
 		}
 	}
 
@@ -123,20 +142,34 @@ func (c *Connection) Send(msg *emailq.Msg) error {
 		if !isReply(err) {
 			c.broken = true
 		}
-		return err
+		return nil, err
 	}
 
-	return nil
+	return refused, nil
 }
 
 // abort ends a transaction the server refused part-way, so that the next MAIL FROM is not
 // answered "503 Sender already specified". A connection that failed is given up instead.
 func (c *Connection) abort(err error) error {
-	if !isReply(err) || c.c.Reset() != nil {
+	if isReply(err) {
+		c.reset()
+	} else {
 		c.broken = true
 	}
 
 	return err
+}
+
+func (c *Connection) reset() {
+	if c.c.Reset() != nil {
+		c.broken = true
+	}
+}
+
+// Permanent reports whether err is a 5xx reply: sending the same thing again will not help.
+func Permanent(err error) bool {
+	var reply *textproto.Error
+	return errors.As(err, &reply) && reply.Code >= 500
 }
 
 // Usable reports whether the session can carry another message.

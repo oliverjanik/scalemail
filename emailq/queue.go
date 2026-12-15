@@ -90,53 +90,42 @@ func (q *EmailQ) Push(msg *Msg) error {
 	return err
 }
 
-// Retry takes msg from outgoing queue and places that in the Retry queue
-func (q *EmailQ) Retry(key []byte) error {
+// Settle takes msg out of outgoing once a send attempt is over: the deferred recipients go back on
+// the queue as a retry and the rejected ones to the Dead Letter queue. Anyone else was delivered.
+func (q *EmailQ) Settle(key []byte, deferred, rejected []string) error {
 	return q.db.Update(func(tx *bolt.Tx) error {
 		outgoing := tx.Bucket(outgoingBucket)
 
-		msg := outgoing.Get(key)
-		if msg == nil {
+		v := outgoing.Get(key)
+		if v == nil {
 			return fmt.Errorf("Message not found in outgoing bucket")
 		}
 
-		err := outgoing.Delete(key)
-		if err != nil {
+		m := decode(v)
+
+		if err := outgoing.Delete(key); err != nil {
 			return err
 		}
 
-		incoming := tx.Bucket(incomingBucket)
+		if len(rejected) > 0 {
+			dead := *m
+			dead.To = rejected
 
-		m := decode(msg)
+			if err := tx.Bucket(deadBucket).Put(key, encode(&dead)); err != nil {
+				return err
+			}
+		}
+
+		if len(deferred) == 0 {
+			return nil
+		}
+
+		m.To = deferred
 		m.Retry++
 
 		t := time.Now().Add(time.Duration(m.Retry*m.Retry*2) * time.Minute)
-		key = []byte(t.Format(time.RFC3339Nano))
 
-		msg = encode(m)
-
-		return incoming.Put(key, msg)
-	})
-}
-
-// Kill takes msg out of outgoing and pushed that to Dead Letter queue
-func (q *EmailQ) Kill(key []byte) error {
-	return q.db.Update(func(tx *bolt.Tx) error {
-		outgoing := tx.Bucket(outgoingBucket)
-
-		msg := outgoing.Get(key)
-		if msg == nil {
-			return fmt.Errorf("Message not found in outgoing bucket")
-		}
-
-		err := outgoing.Delete(key)
-		if err != nil {
-			return err
-		}
-
-		retry := tx.Bucket(deadBucket)
-
-		return retry.Put(key, msg)
+		return tx.Bucket(incomingBucket).Put([]byte(t.Format(time.RFC3339Nano)), encode(m))
 	})
 }
 
@@ -217,14 +206,6 @@ func (q *EmailQ) Recover() error {
 		}
 
 		return nil
-	})
-}
-
-// RemoveDelivered removes successfully delivered message
-func (q *EmailQ) RemoveDelivered(key []byte) error {
-	return q.db.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket(outgoingBucket)
-		return b.Delete(key)
 	})
 }
 

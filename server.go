@@ -17,7 +17,10 @@ import (
 	"scalemail/sender"
 )
 
-const version = "0.13"
+const (
+	version    = "0.13"
+	maxRetries = 6
+)
 
 var (
 	q         *emailq.EmailQ
@@ -147,7 +150,7 @@ func sendBatch(host string, messages []msgWithKey) {
 		log.Println("Skipping test domain:", host)
 
 		for _, m := range messages {
-			handleSuccess(m.key)
+			finish(m.key, m.msg, nil, nil)
 		}
 
 		return
@@ -167,9 +170,11 @@ func sendBatch(host string, messages []msgWithKey) {
 
 			log.Println("Connecting to", host)
 
+			// Not reaching or greeting the server is no verdict on the messages: retry them all.
 			if err := connect(c, host); err != nil {
 				for _, rest := range messages[i:] {
-					handleError(rest.key, rest.msg, err)
+					log.Printf("Sending failed for %v: %v\n", rest.msg.To, err)
+					finish(rest.key, rest.msg, rest.msg.To, nil)
 				}
 
 				return
@@ -182,12 +187,31 @@ func sendBatch(host string, messages []msgWithKey) {
 			log.Printf("Retrying (%v) email out to %v\n", m.msg.Retry, m.msg.To)
 		}
 
-		err := c.Send(m.msg)
+		refused, err := c.Send(m.msg)
 		if err != nil {
-			handleError(m.key, m.msg, err)
-		} else {
-			handleSuccess(m.key)
+			log.Printf("Sending failed for %v: %v\n", m.msg.To, err)
+
+			if sender.Permanent(err) {
+				finish(m.key, m.msg, nil, m.msg.To)
+			} else {
+				finish(m.key, m.msg, m.msg.To, nil)
+			}
+
+			continue
 		}
+
+		var deferred, rejected []string
+		for _, r := range refused {
+			log.Printf("Sending failed for %v: %v\n", r.Addr, r.Err)
+
+			if sender.Permanent(r.Err) {
+				rejected = append(rejected, r.Addr)
+			} else {
+				deferred = append(deferred, r.Addr)
+			}
+		}
+
+		finish(m.key, m.msg, deferred, rejected)
 	}
 }
 
@@ -216,29 +240,22 @@ func groupByHost(keys [][]byte, messages []*emailq.Msg) map[string][]msgWithKey 
 	return result
 }
 
-func handleSuccess(key []byte) {
-	err := q.RemoveDelivered(key)
-	if err != nil {
-		log.Println("Error removing delivered:", err)
-	}
-}
-
-func handleError(key []byte, msg *emailq.Msg, err error) {
-	log.Println("Sending failed for", msg.To, "message scheduled for retry:", err)
-
-	if msg.Retry == 6 {
-		log.Println("Maximum retries reached:", msg.To)
-		err = q.Kill(key)
-		if err != nil {
-			log.Println("Error killing msg:", err)
-		}
-		return
+// finish takes a message off the outgoing queue after a send attempt: deferred recipients are
+// retried later, rejected ones dead-lettered, and the rest were delivered.
+func finish(key []byte, msg *emailq.Msg, deferred, rejected []string) {
+	// scalemail-report counts both lines as dead letters.
+	if len(rejected) > 0 {
+		log.Println("Dead-lettered, refused by the server:", rejected)
 	}
 
-	// schedule for retry
-	err = q.Retry(key)
-	if err != nil {
-		log.Println("Error retrying:", err)
+	if len(deferred) > 0 && msg.Retry == maxRetries {
+		log.Println("Maximum retries reached:", deferred)
+		rejected = append(rejected, deferred...)
+		deferred = nil
+	}
+
+	if err := q.Settle(key, deferred, rejected); err != nil {
+		log.Println("Error settling message:", err)
 	}
 }
 
