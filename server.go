@@ -17,7 +17,10 @@ import (
 	"scalemail/sender"
 )
 
-const version = "0.13"
+const (
+	version    = "0.13"
+	maxRetries = 6
+)
 
 var (
 	q         *emailq.EmailQ
@@ -74,7 +77,11 @@ func handle(msg *daemon.Msg) {
 		log.Println("Pushing incoming email", msg.To, ". Queue length", q.Length())
 	}
 
-	// wake up sender
+	wake()
+}
+
+// wake makes the sender check the queue now rather than at the next tick.
+func wake() {
 	select {
 	case signal <- struct{}{}:
 	default:
@@ -85,7 +92,15 @@ func handle(msg *daemon.Msg) {
 func split(msg *daemon.Msg) (messages []*emailq.Msg) {
 	hostMap := make(map[string][]string)
 
+	seen := make(map[string]bool)
+
 	for _, to := range msg.To {
+		// a repeated address would be sent the message twice, or both sent and retried
+		if seen[to] {
+			continue
+		}
+		seen[to] = true
+
 		host := strings.Split(to, "@")[1]
 		hostMap[host] = append(hostMap[host], to)
 	}
@@ -147,7 +162,7 @@ func sendBatch(host string, messages []msgWithKey) {
 		log.Println("Skipping test domain:", host)
 
 		for _, m := range messages {
-			handleSuccess(m.key)
+			finish(m.key, m.msg, nil, nil)
 		}
 
 		return
@@ -167,9 +182,11 @@ func sendBatch(host string, messages []msgWithKey) {
 
 			log.Println("Connecting to", host)
 
+			// Not reaching or greeting the server is no verdict on the messages: retry them all.
 			if err := connect(c, host); err != nil {
 				for _, rest := range messages[i:] {
-					handleError(rest.key, rest.msg, err)
+					log.Printf("Sending failed for %v: %v\n", rest.msg.To, err)
+					finish(rest.key, rest.msg, rest.msg.To, nil)
 				}
 
 				return
@@ -182,12 +199,18 @@ func sendBatch(host string, messages []msgWithKey) {
 			log.Printf("Retrying (%v) email out to %v\n", m.msg.Retry, m.msg.To)
 		}
 
-		err := c.Send(m.msg)
-		if err != nil {
-			handleError(m.key, m.msg, err)
-		} else {
-			handleSuccess(m.key)
+		var deferred, rejected []string
+		for _, r := range c.Send(m.msg) {
+			log.Printf("Sending failed for %v: %v\n", r.Addr, r.Err)
+
+			if r.Permanent {
+				rejected = append(rejected, r.Addr)
+			} else {
+				deferred = append(deferred, r.Addr)
+			}
 		}
+
+		finish(m.key, m.msg, deferred, rejected)
 	}
 }
 
@@ -216,29 +239,28 @@ func groupByHost(keys [][]byte, messages []*emailq.Msg) map[string][]msgWithKey 
 	return result
 }
 
-func handleSuccess(key []byte) {
-	err := q.RemoveDelivered(key)
-	if err != nil {
-		log.Println("Error removing delivered:", err)
-	}
-}
-
-func handleError(key []byte, msg *emailq.Msg, err error) {
-	log.Println("Sending failed for", msg.To, "message scheduled for retry:", err)
-
-	if msg.Retry == 6 {
-		log.Println("Maximum retries reached:", msg.To)
-		err = q.Kill(key)
-		if err != nil {
-			log.Println("Error killing msg:", err)
-		}
-		return
+// finish takes a message off the outgoing queue after a send attempt: deferred recipients are
+// retried later, rejected ones dead-lettered, and the rest were delivered.
+func finish(key []byte, msg *emailq.Msg, deferred, rejected []string) {
+	// scalemail-report counts both lines as dead letters.
+	if len(rejected) > 0 {
+		log.Println("Dead-lettered, refused by the server:", rejected)
 	}
 
-	// schedule for retry
-	err = q.Retry(key)
-	if err != nil {
-		log.Println("Error retrying:", err)
+	// Settle counts only an attempt that reached nobody as a retry.
+	if len(deferred) > 0 && msg.Retry == maxRetries && len(deferred)+len(rejected) == len(msg.To) {
+		log.Println("Maximum retries reached:", deferred)
+		rejected = append(rejected, deferred...)
+		deferred = nil
+	}
+
+	if err := q.Settle(key, deferred, rejected); err != nil {
+		log.Println("Error settling message:", err)
+	}
+
+	// Settle queues the rest of a partly delivered message to go now.
+	if len(deferred) > 0 && len(deferred)+len(rejected) < len(msg.To) {
+		wake()
 	}
 }
 
