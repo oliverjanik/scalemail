@@ -77,7 +77,11 @@ func handle(msg *daemon.Msg) {
 		log.Println("Pushing incoming email", msg.To, ". Queue length", q.Length())
 	}
 
-	// wake up sender
+	wake()
+}
+
+// wake makes the sender check the queue now rather than at the next tick.
+func wake() {
 	select {
 	case signal <- struct{}{}:
 	default:
@@ -252,6 +256,11 @@ func finish(key []byte, msg *emailq.Msg, deferred, rejected []string) {
 
 	if err := q.Settle(key, deferred, rejected); err != nil {
 		log.Println("Error settling message:", err)
+	}
+
+	// Settle queues the rest of a partly delivered message to go now.
+	if len(deferred) > 0 && len(deferred)+len(rejected) < len(msg.To) {
+		wake()
 	}
 }
 

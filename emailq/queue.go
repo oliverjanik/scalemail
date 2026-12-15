@@ -126,12 +126,12 @@ func (q *EmailQ) Settle(key []byte, deferred, rejected []string) error {
 
 		// A server taking one recipient per transaction is progress, not failure: only an attempt
 		// that reached nobody counts towards the retries and lengthens the wait.
+		t := time.Now()
 		if len(deferred)+len(rejected) == len(m.To) {
 			m.Retry++
+			t = t.Add(time.Duration(m.Retry*m.Retry*2) * time.Minute)
 		}
 		m.To = deferred
-
-		t := time.Now().Add(time.Duration(m.Retry*m.Retry*2) * time.Minute)
 
 		return tx.Bucket(incomingBucket).Put([]byte(t.Format(time.RFC3339Nano)), encode(m))
 	})
