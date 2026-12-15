@@ -81,15 +81,19 @@ func converse(c *textproto.Conn) {
 		cmd := strings.ToUpper(s[:4])
 
 		switch cmd {
+		// EHLO, HELO, MAIL and RSET each start a new transaction, and so does the end of DATA:
+		// a client may send several messages on one session, and each message is for its own
+		// recipients only (RFC 5321 4.1.4).
 		case "EHLO":
 			write(c, "250-8BITMIME")
 			fallthrough
 
 		case "HELO":
+			msg = Msg{}
 			write(c, "250 I need orders")
 
 		case "MAIL":
-			msg.From = parseAddr(s)
+			msg = Msg{From: parseAddr(s)}
 			if msg.From == "" {
 				write(c, "501 Invalid email")
 			} else {
@@ -113,11 +117,14 @@ func converse(c *textproto.Conn) {
 			}
 			msg.Data = data
 
-			defaultHandle(&msg)
+			received := msg
+			msg = Msg{}
+			defaultHandle(&received)
 
 			write(c, "250 We move")
 
 		case "RSET":
+			msg = Msg{}
 			write(c, "250 OK")
 
 		case "QUIT":
