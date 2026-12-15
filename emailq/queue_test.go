@@ -70,7 +70,8 @@ func TestRetryFlow(t *testing.T) {
 	}
 }
 
-// A partly delivered message: "b" was deferred and "c" rejected, so only they stay queued.
+// A partly delivered message: "a" got it, "b" was deferred and "c" rejected. "b" is retried at once,
+// with no retry counted, since the attempt made progress.
 func TestSettleSplitsRecipients(t *testing.T) {
 	m := createMsg()
 	m.To = []string{"a", "b", "c"}
@@ -85,12 +86,13 @@ func TestSettleSplitsRecipients(t *testing.T) {
 		t.Fatal("Error settling:", err)
 	}
 
-	q.db.View(func(tx *bolt.Tx) error {
-		_, v := tx.Bucket(incomingBucket).Cursor().Last()
-		if retry := decode(v); len(retry.To) != 1 || retry.To[0] != "b" || retry.Retry != 1 {
-			t.Errorf("retry queued as %v (retry %v), want [b] (retry 1)", retry.To, retry.Retry)
-		}
+	retryKey, retry, err := q.Pop()
+	if err != nil || retryKey == nil || len(retry.To) != 1 || retry.To[0] != "b" || retry.Retry != 0 {
+		t.Fatalf("retry popped as %v, want [b] due now with retry 0 (err %v)", retry, err)
+	}
+	q.Settle(retryKey, nil, nil)
 
+	q.db.View(func(tx *bolt.Tx) error {
 		if dead := decode(tx.Bucket(deadBucket).Get(key)); len(dead.To) != 1 || dead.To[0] != "c" {
 			t.Errorf("dead letter holds %v, want [c]", dead.To)
 		}

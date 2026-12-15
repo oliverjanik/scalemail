@@ -158,8 +158,13 @@ func TestRefusedRecipientsDoNotStopTheOthers(t *testing.T) {
 
 	refused := c.Send(msg("no-reply@unifii.test", "ok@example.org", "later@example.org", "gone@example.org"))
 
-	if got := <-delivered; len(got) != 1 || !strings.Contains(got[0], "ok@example.org") {
-		t.Fatalf("body went to %v, want ok@ only", got)
+	select {
+	case got := <-delivered:
+		if len(got) != 1 || !strings.Contains(got[0], "ok@example.org") {
+			t.Fatalf("body went to %v, want ok@ only", got)
+		}
+	default:
+		t.Fatal("the body was never sent")
 	}
 
 	if len(refused) != 2 || refused[0].Addr != "later@example.org" || refused[0].Permanent ||

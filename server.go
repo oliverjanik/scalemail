@@ -88,7 +88,15 @@ func handle(msg *daemon.Msg) {
 func split(msg *daemon.Msg) (messages []*emailq.Msg) {
 	hostMap := make(map[string][]string)
 
+	seen := make(map[string]bool)
+
 	for _, to := range msg.To {
+		// a repeated address would be sent the message twice, or both sent and retried
+		if seen[to] {
+			continue
+		}
+		seen[to] = true
+
 		host := strings.Split(to, "@")[1]
 		hostMap[host] = append(hostMap[host], to)
 	}
@@ -235,7 +243,8 @@ func finish(key []byte, msg *emailq.Msg, deferred, rejected []string) {
 		log.Println("Dead-lettered, refused by the server:", rejected)
 	}
 
-	if len(deferred) > 0 && msg.Retry == maxRetries {
+	// Settle counts only an attempt that reached nobody as a retry.
+	if len(deferred) > 0 && msg.Retry == maxRetries && len(deferred)+len(rejected) == len(msg.To) {
 		log.Println("Maximum retries reached:", deferred)
 		rejected = append(rejected, deferred...)
 		deferred = nil
